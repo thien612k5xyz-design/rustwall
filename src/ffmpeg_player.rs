@@ -225,7 +225,7 @@ impl FfmpegPlayer {
                     if let Some(spare) = slot.spare.take() {
                         work_buf = spare;
                     } else {
-                        continue;
+                        break;
                     }
                 }
             }
