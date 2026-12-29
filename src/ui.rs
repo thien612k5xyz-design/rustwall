@@ -48,6 +48,7 @@ pub const ID_COMBO_MONITOR: usize = 1009;
 pub const ID_COMBO_SPEED: usize = 1010;
 pub const ID_CHK_MUTE: usize = 1011;
 pub const ID_SLIDER_VOL: usize = 1012;
+pub const ID_CHK_EXIT_BATTERY: usize = 1013;
 pub const ID_CHK_AUTOSTART: usize = 1014;
 pub const ID_LBL_STATUS: usize = 1015;
 pub const ID_LBL_VOL_VAL: usize = 1016;
@@ -219,7 +220,7 @@ impl ControlPanel {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 s(540),
-                s(504),
+                s(530),
                 None,
                 None,
                 Some(hinst.into()),
@@ -514,13 +515,24 @@ impl ControlPanel {
             }
             make(w!("STATIC"), "30%", 0, 448, 355, 58, 20, ID_LBL_VOL_VAL, false);
 
-            // Row 6: Startup checkbox
+            // Row 6: Power & startup checkboxes
+            make(
+                w!("BUTTON"),
+                "Tự thoát khi rút sạc (chạy bằng pin)",
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+                16,
+                386,
+                492,
+                24,
+                ID_CHK_EXIT_BATTERY,
+                false,
+            );
             make(
                 w!("BUTTON"),
                 "Khởi động cùng Windows (chạy ẩn trong khay hệ thống)",
                 BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
                 16,
-                388,
+                413,
                 492,
                 24,
                 ID_CHK_AUTOSTART,
@@ -533,7 +545,7 @@ impl ControlPanel {
                 "Đóng cửa sổ này vẫn giữ hình nền chạy nền siêu nhẹ trong khay hệ thống.",
                 0,
                 16,
-                422,
+                448,
                 492,
                 38,
                 ID_LBL_STATUS,
@@ -655,6 +667,18 @@ impl ControlPanel {
             if let Ok(lbl) = GetDlgItem(Some(self.hwnd), ID_LBL_VOL_VAL as i32) {
                 let t = to_wide_null(&format!("{}%", cfg.volume));
                 let _ = SetWindowTextW(lbl, PCWSTR(t.as_ptr()));
+            }
+            if let Ok(chk) = GetDlgItem(Some(self.hwnd), ID_CHK_EXIT_BATTERY as i32) {
+                let _ = SendMessageW(
+                    chk,
+                    BM_SETCHECK,
+                    Some(WPARAM(if cfg.exit_on_battery {
+                        BST_CHECKED
+                    } else {
+                        BST_UNCHECKED
+                    })),
+                    None,
+                );
             }
             if let Ok(chk) = GetDlgItem(Some(self.hwnd), ID_CHK_AUTOSTART as i32) {
                 let _ = SendMessageW(

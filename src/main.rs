@@ -11,20 +11,26 @@ mod wallpaper;
 
 use std::env;
 
-use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{w, GUID};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+    SYSTEM_POWER_STATUS,
+};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, HWND_MESSAGE,
-    MSG, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW,
+    RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG,
+    REGISTER_NOTIFICATION_FLAGS, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use config::{is_autostart_enabled, set_autostart, Config, FitMode, GpuMode};
@@ -33,20 +39,36 @@ use memory::{is_supported_video, trim_working_set};
 use tray::{
     TrayIcon, ID_TRAY_AUTOSTART, ID_TRAY_EXIT, ID_TRAY_FIT_FIT, ID_TRAY_FIT_FILL,
     ID_TRAY_FIT_STRETCH, ID_TRAY_FPS_30, ID_TRAY_FPS_60, ID_TRAY_GPU_DISCRETE,
-    ID_TRAY_GPU_INTEGRATED, ID_TRAY_OPEN_UI, ID_TRAY_PICK_VIDEO, ID_TRAY_TOGGLE_MUTE,
-    ID_TRAY_TOGGLE_PAUSE, WM_TRAY_ICON,
+    ID_TRAY_GPU_INTEGRATED, ID_TRAY_OPEN_UI, ID_TRAY_PICK_VIDEO, ID_TRAY_TOGGLE_EXIT_BATTERY,
+    ID_TRAY_TOGGLE_MUTE, ID_TRAY_TOGGLE_PAUSE, WM_TRAY_ICON,
 };
 use ui::{
     pick_video_file, ControlPanel, ID_BTN_APPLY, ID_BTN_PAUSE, ID_BTN_PICK, ID_BTN_REMOVE,
-    ID_BTN_STOP, ID_CHK_AUTOSTART, ID_CHK_MUTE, ID_COMBO_FIT, ID_COMBO_FPS, ID_COMBO_GPU,
-    ID_COMBO_MONITOR, ID_COMBO_SPEED, ID_LIST_RECENT, ID_SLIDER_VOL, WM_APP_UI_ACTION,
-    WM_APP_UI_CLOSED,
+    ID_BTN_STOP, ID_CHK_AUTOSTART, ID_CHK_EXIT_BATTERY, ID_CHK_MUTE, ID_COMBO_FIT, ID_COMBO_FPS,
+    ID_COMBO_GPU, ID_COMBO_MONITOR, ID_COMBO_SPEED, ID_LIST_RECENT, ID_SLIDER_VOL,
+    WM_APP_UI_ACTION, WM_APP_UI_CLOSED,
 };
 use wallpaper::WallpaperManager;
 
 const APP_CLASS: windows::core::PCWSTR = w!("RustWallHiddenHost");
 const TIMER_TICK_ID: usize = 1;
 const TIMER_WATCH_ID: usize = 2;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+
+fn is_on_battery() -> bool {
+    unsafe {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut status).is_ok() {
+            // 0 = Offline (unplugged / battery), 1 = Online (AC), 255 = Unknown.
+            status.ACLineStatus == 0
+        } else {
+            false
+        }
+    }
+}
 
 struct AppState {
     hwnd: HWND,
@@ -57,11 +79,24 @@ struct AppState {
     taskbar_created_msg: u32,
     tick_timer_running: bool,
     tick_timer_ms: u32,
+    allow_battery: bool,
 }
 
 static mut APP_STATE: *mut AppState = std::ptr::null_mut();
 
 impl AppState {
+    fn check_battery_exit(&mut self) -> bool {
+        if self.cfg.exit_on_battery && !self.allow_battery && is_on_battery() {
+            memory::log_line("exiting: unplugged (running on battery)");
+            self.manager.stop_and_clear();
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return true;
+        }
+        false
+    }
+
     fn sync_tick_timer(&mut self) {
         let should_run = self.manager.is_active() && !self.manager.is_effectively_paused();
         // Use 16ms/10ms timer granularity (Windows timer quantizes to 15.6ms) while
@@ -212,6 +247,13 @@ impl AppState {
                     }
                 }
             }
+            ID_CHK_EXIT_BATTERY => {
+                if let Some(ref panel) = self.panel {
+                    self.cfg.exit_on_battery = panel.is_checked(ID_CHK_EXIT_BATTERY);
+                    self.cfg.save();
+                    let _ = self.check_battery_exit();
+                }
+            }
             ID_CHK_AUTOSTART => {
                 if let Some(ref panel) = self.panel {
                     let checked = panel.is_checked(ID_CHK_AUTOSTART);
@@ -240,6 +282,12 @@ impl AppState {
                 self.cfg.muted = !self.cfg.muted;
                 self.cfg.save();
                 self.manager.update_audio(&self.cfg);
+                self.refresh_ui();
+            }
+            ID_TRAY_TOGGLE_EXIT_BATTERY => {
+                self.cfg.exit_on_battery = !self.cfg.exit_on_battery;
+                self.cfg.save();
+                let _ = self.check_battery_exit();
                 self.refresh_ui();
             }
             ID_TRAY_FIT_FILL => {
@@ -315,10 +363,19 @@ unsafe extern "system" fn app_wnd_proc(
             return LRESULT(0);
         }
         match msg {
+            WM_POWERBROADCAST => {
+                if wparam.0 == PBT_POWERSETTINGCHANGE || wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                    let _ = state.check_battery_exit();
+                }
+                return LRESULT(1);
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_TICK_ID {
                     state.manager.tick(&state.cfg);
                 } else if wparam.0 == TIMER_WATCH_ID {
+                    if state.check_battery_exit() {
+                        return LRESULT(0);
+                    }
                     state.manager.maintain_zorder(&state.cfg);
                     if let Some(ref panel) = state.panel {
                         panel.update_status(
@@ -378,14 +435,16 @@ unsafe extern "system" fn app_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn parse_cli() -> (bool, Option<String>) {
+fn parse_cli() -> (bool, bool, Option<String>) {
     let mut minimized = false;
+    let mut allow_battery = false;
     let mut video: Option<String> = None;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--minimized" | "-m" => minimized = true,
+            "--allow-battery" => allow_battery = true,
             "--video" | "-v" => {
                 if let Some(next) = args.get(i + 1) {
                     video = Some(next.clone());
@@ -396,7 +455,7 @@ fn parse_cli() -> (bool, Option<String>) {
         }
         i += 1;
     }
-    (minimized, video)
+    (minimized, allow_battery, video)
 }
 
 fn main() {
@@ -450,13 +509,31 @@ fn main() {
             }
         };
 
-        let (start_minimized, cli_video) = parse_cli();
+        let (start_minimized, allow_battery, cli_video) = parse_cli();
         let mut cfg = Config::load();
         if let Some(ref v) = cli_video {
             cfg.current_video = Some(v.clone());
             cfg.add_recent(v);
             cfg.save();
         }
+
+        // Exit immediately if unplugged and exit_on_battery is enabled (unless --allow-battery).
+        if cfg.exit_on_battery && !allow_battery && is_on_battery() {
+            memory::log_line("exiting on startup: running on battery (exit_on_battery=1)");
+            let _ = MFShutdown();
+            CoUninitialize();
+            if let Ok(m) = mutex {
+                let _ = ReleaseMutex(m);
+            }
+            return;
+        }
+
+        let power_notify = RegisterPowerSettingNotification(
+            HANDLE(hwnd.0),
+            &GUID_ACDC_POWER_SOURCE,
+            REGISTER_NOTIFICATION_FLAGS(0),
+        )
+        .ok();
 
         let manager = WallpaperManager::new(hwnd, cfg.gpu_mode);
         let tray = TrayIcon::new(hwnd);
@@ -471,6 +548,7 @@ fn main() {
             taskbar_created_msg,
             tick_timer_running: false,
             tick_timer_ms: 0,
+            allow_battery,
         });
         APP_STATE = Box::into_raw(state);
 
@@ -498,6 +576,9 @@ fn main() {
 
         let _ = KillTimer(Some(hwnd), TIMER_TICK_ID);
         let _ = KillTimer(Some(hwnd), TIMER_WATCH_ID);
+        if let Some(pn) = power_notify {
+            let _ = UnregisterPowerSettingNotification(pn);
+        }
 
         // Clean shutdown: drops WallpaperManager (destroys surface & restores desktop) & TrayIcon.
         let boxed = Box::from_raw(APP_STATE);

@@ -20,6 +20,7 @@ pub const ID_TRAY_OPEN_UI: usize = 2001;
 pub const ID_TRAY_PICK_VIDEO: usize = 2002;
 pub const ID_TRAY_TOGGLE_PAUSE: usize = 2003;
 pub const ID_TRAY_TOGGLE_MUTE: usize = 2004;
+pub const ID_TRAY_TOGGLE_EXIT_BATTERY: usize = 2005;
 pub const ID_TRAY_FIT_FILL: usize = 2006;
 pub const ID_TRAY_FIT_FIT: usize = 2007;
 pub const ID_TRAY_FIT_STRETCH: usize = 2008;
@@ -111,6 +112,19 @@ impl TrayIcon {
 
             let mute_flags = MF_STRING | if cfg.muted { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, mute_flags, ID_TRAY_TOGGLE_MUTE, w!("Tắt tiếng"));
+
+            let bat_flags = MF_STRING
+                | if cfg.exit_on_battery {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(
+                menu,
+                bat_flags,
+                ID_TRAY_TOGGLE_EXIT_BATTERY,
+                w!("Tự thoát khi rút sạc"),
+            );
 
             // Fit mode submenu
             if let Ok(fit_menu) = CreatePopupMenu() {

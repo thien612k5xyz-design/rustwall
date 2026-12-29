@@ -21,6 +21,7 @@ Phần mềm chạy **hình nền động (live wallpaper)** viết bằng **Rus
   - 3 chế độ co giãn: Phủ kín (cắt viền), Vừa khung (giữ tỉ lệ), Kéo giãn.
   - Giới hạn FPS (**30 FPS nhẹ nhất** / **60 FPS mượt nhất**) giúp giảm mạnh tải NVDEC/3D ở 2.8K.
   - Đa màn hình (Tất cả / Màn hình chính / Từng màn hình riêng).
+  - Tự động thoát gọn gàng ngay khi **rút sạc / dùng pin** (`exit_on_battery=1` mặc định, nhận sự kiện `RegisterPowerSettingNotification` `GUID_ACDC_POWER_SOURCE`, 0% CPU thêm). Dùng `--allow-battery` hoặc chỉnh `exit_on_battery=0` trong `config.ini` nếu muốn chạy khi dùng pin.
   - Không chạy vòng quét tiến trình / cửa sổ toàn màn hình ngầm để tối ưu nhẹ tối đa (bạn chủ động **Tạm dừng** / **Dừng hẳn** / **Thoát** từ khay hệ thống khi chơi game).
   - Khởi động cùng Windows (chạy ẩn trong khay hệ thống).
   - Tự gắn lại khi `explorer.exe` khởi động lại hoặc đổi độ phân giải màn hình.
@@ -43,6 +44,7 @@ Tệp thực thi sau khi biên dịch nằm ở `target\release\rustwall.exe` (~
 - Chạy trực tiếp `rustwall.exe` để mở bảng điều khiển.
 - Các tham số dòng lệnh tùy chọn:
   - `--minimized` (hoặc `-m`): chạy ẩn ngay trong khay hệ thống.
+  - `--allow-battery`: tạm thời bỏ qua chế độ tự thoát khi rút sạc cho phiên chạy đó.
   - `--video "C:\duong-dan\video.mp4"` (hoặc `-v`): phát ngay video chỉ định.
 - Đóng cửa sổ bảng điều khiển (`X`) chỉ đóng UI để tiết kiệm RAM, hình nền vẫn chạy bình thường. Muốn thoát hẳn, chuột phải vào biểu tượng **RustWall** ở khay hệ thống -> **Thoát RustWall**.
 - Log chẩn đoán nhẹ (chỉ ghi lúc khởi tạo/chuyển GPU/lỗi): `%APPDATA%\RustWall\rustwall.log`.

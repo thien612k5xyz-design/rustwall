@@ -116,6 +116,7 @@ pub struct Config {
     pub muted: bool,
     pub volume: u32,
     pub speed_percent: u32,
+    pub exit_on_battery: bool,
     pub monitor_target: MonitorTarget,
     pub target_fps: u32,
     pub recent: Vec<String>,
@@ -130,6 +131,7 @@ impl Default for Config {
             muted: true,
             volume: 30,
             speed_percent: 100,
+            exit_on_battery: true,
             monitor_target: MonitorTarget::All,
             target_fps: 30,
             recent: Vec::new(),
@@ -177,6 +179,9 @@ impl Config {
                         cfg.speed_percent = val.clamp(25, 250);
                     }
                 }
+                "exit_on_battery" => {
+                    cfg.exit_on_battery = matches!(v, "1" | "true" | "yes")
+                }
                 "monitor_target" => cfg.monitor_target = MonitorTarget::from_key(v),
                 "target_fps" | "low_power_ffmpeg_fps" => {
                     if let Ok(val) = v.parse::<u32>() {
@@ -221,6 +226,11 @@ impl Config {
         out.push_str("speed_percent=");
         out.push_str(&self.speed_percent.to_string());
         out.push('\n');
+        out.push_str(if self.exit_on_battery {
+            "exit_on_battery=1\n"
+        } else {
+            "exit_on_battery=0\n"
+        });
         out.push_str("monitor_target=");
         out.push_str(&self.monitor_target.to_key());
         out.push('\n');
