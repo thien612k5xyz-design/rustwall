@@ -2,6 +2,8 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
@@ -11,16 +13,22 @@ use crate::media_engine::D3DHost;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+struct FrameSlot {
+    ready: Option<Vec<u8>>,
+    spare: Option<Vec<u8>>,
+    stop: bool,
+    eof_before_frame: bool,
+    eof: bool,
+}
+
 /// Ultra-lightweight fallback player powered by `ffmpeg.exe` for formats unsupported by
 /// Windows Media Foundation (e.g. `.webm`, `.mkv`, VP9/AV1 without OS extensions).
 ///
 /// Optimizations:
 /// - Only spawned if Media Foundation fails on a video file.
-/// - Requests `-hwaccel cuda` when running on a discrete NVIDIA GPU (or `d3d11va` otherwise)
-///   so 2.8K/4K decoding stays off the CPU and avoids saturating the iGPU.
-/// - Decodes straight to monitor resolution into ONE reused buffer, then uploads directly
-///   via `UpdateSubresource` (no duplicate staging texture in VRAM/RAM).
-/// - Kills `ffmpeg.exe` and frees the buffer completely when paused.
+/// - Reads pipe I/O on a background thread so the UI/tray thread never blocks.
+/// - Swaps two pre-allocated buffers in O(1) (zero per-frame cloning).
+/// - Kills `ffmpeg.exe`, joins reader thread, and drops buffers completely when paused.
 pub struct FfmpegPlayer {
     ffmpeg_path: PathBuf,
     video_path: String,
@@ -31,7 +39,8 @@ pub struct FfmpegPlayer {
     speed_percent: u32,
     prefer_cuda: bool,
     child: Option<Child>,
-    frame_buf: Vec<u8>,
+    reader: Option<JoinHandle<()>>,
+    shared: Option<Arc<(Mutex<FrameSlot>, Condvar)>>,
     next_frame_due: Instant,
     frame_interval: Duration,
     paused: bool,
@@ -70,7 +79,8 @@ impl FfmpegPlayer {
             speed_percent,
             prefer_cuda,
             child: None,
-            frame_buf: Vec::new(),
+            reader: None,
+            shared: None,
             next_frame_due: Instant::now(),
             frame_interval,
             paused: false,
@@ -107,7 +117,7 @@ impl FfmpegPlayer {
     }
 
     fn spawn_process(&mut self, start_secs: f64, try_cuda: bool) {
-        self.kill_process();
+        self.stop_process();
         self.used_hwaccel = try_cuda;
         self.rendered_any = false;
 
@@ -147,24 +157,104 @@ impl FfmpegPlayer {
             .arg("bgra")
             .arg("pipe:1");
 
-        if let Ok(child) = cmd.spawn() {
-            let needed = (self.width as usize)
-                .saturating_mul(self.height as usize)
-                .saturating_mul(4);
-            if self.frame_buf.len() != needed {
-                self.frame_buf = vec![0u8; needed];
-            }
-            self.child = Some(child);
-            self.started_at = Instant::now();
-            self.next_frame_due = Instant::now();
+        let Ok(mut child) = cmd.spawn() else {
+            return;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+
+        let frame_bytes = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        if frame_bytes == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
         }
+
+        let shared = Arc::new((
+            Mutex::new(FrameSlot {
+                ready: None,
+                spare: Some(vec![0u8; frame_bytes]),
+                stop: false,
+                eof_before_frame: false,
+                eof: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_shared = Arc::clone(&shared);
+
+        let reader = thread::spawn(move || {
+            let mut work_buf = vec![0u8; frame_bytes];
+            let mut got_any = false;
+            loop {
+                if stdout.read_exact(&mut work_buf).is_err() {
+                    let (lock, cvar) = &*thread_shared;
+                    if let Ok(mut slot) = lock.lock() {
+                        slot.eof = true;
+                        slot.eof_before_frame = !got_any;
+                        cvar.notify_all();
+                    }
+                    break;
+                }
+                got_any = true;
+                let (lock, cvar) = &*thread_shared;
+                let Ok(mut slot) = lock.lock() else {
+                    break;
+                };
+                if slot.stop {
+                    break;
+                }
+                // Swap with unread ready buffer (drop oldest frame) or take spare.
+                if let Some(old_ready) = slot.ready.replace(work_buf) {
+                    work_buf = old_ready;
+                } else if let Some(spare) = slot.spare.take() {
+                    work_buf = spare;
+                } else {
+                    // Wait for UI to return spare buffer; at most 2 buffers ever exist.
+                    let res = cvar.wait_while(slot, |s| !s.stop && s.spare.is_none());
+                    let Ok(mut slot) = res else {
+                        break;
+                    };
+                    if slot.stop {
+                        break;
+                    }
+                    if let Some(spare) = slot.spare.take() {
+                        work_buf = spare;
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        });
+
+        self.child = Some(child);
+        self.reader = Some(reader);
+        self.shared = Some(shared);
+        self.started_at = Instant::now();
+        self.next_frame_due = Instant::now();
     }
 
-    fn kill_process(&mut self) {
+    fn stop_process(&mut self) {
+        if let Some(ref shared) = self.shared {
+            let (lock, cvar) = &**shared;
+            if let Ok(mut slot) = lock.lock() {
+                slot.stop = true;
+                cvar.notify_all();
+            }
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        // Frees both frame buffers immediately.
+        self.shared = None;
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -174,9 +264,7 @@ impl FfmpegPlayer {
         self.paused = paused;
         if paused {
             self.accumulated_secs += self.started_at.elapsed().as_secs_f64();
-            self.kill_process();
-            // Drop raw frame buffer immediately to release RAM while paused.
-            self.frame_buf = Vec::new();
+            self.stop_process();
         } else {
             self.spawn_process(self.accumulated_secs, self.prefer_cuda);
         }
@@ -215,61 +303,84 @@ impl FfmpegPlayer {
             return false;
         }
 
-        let Some(ref mut child) = self.child else {
-            return false;
-        };
-        let Some(stdout) = child.stdout.as_mut() else {
-            return false;
+        let (frame, restart_retry_cuda) = {
+            let Some(ref shared) = self.shared else {
+                return false;
+            };
+            let (lock, _) = &**shared;
+            let Ok(mut slot) = lock.try_lock() else {
+                return false;
+            };
+            let frame = slot.ready.take();
+            let restart = if frame.is_none() && slot.eof {
+                let retry_cuda = if slot.eof_before_frame && self.used_hwaccel {
+                    false
+                } else {
+                    self.prefer_cuda
+                };
+                Some(retry_cuda)
+            } else {
+                None
+            };
+            (frame, restart)
         };
 
-        if stdout.read_exact(&mut self.frame_buf).is_err() {
-            // If CUDA hwaccel exited immediately before producing a frame, retry with auto hwaccel.
-            let retry_cuda = if !self.rendered_any && self.used_hwaccel {
-                false
-            } else {
-                self.prefer_cuda
-            };
-            self.kill_process();
+        if let Some(retry_cuda) = restart_retry_cuda {
+            self.stop_process();
             self.spawn_process(0.0, retry_cuda);
             return false;
         }
 
-        let Ok(back_buffer) = d3d.back_buffer() else {
+        let Some(frame) = frame else {
             return false;
         };
 
-        let copy_w = self.width.min(d3d.width);
-        let copy_h = self.height.min(d3d.height);
-        let row_pitch = self.width.saturating_mul(4);
-        let dst_box = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: copy_w,
-            bottom: copy_h,
-            back: 1,
-        };
-
-        unsafe {
-            d3d.context.UpdateSubresource(
-                &back_buffer,
-                0,
-                Some(&dst_box),
-                self.frame_buf.as_ptr() as *const _,
-                row_pitch,
-                0,
-            );
+        let mut presented = false;
+        if let Ok(back_buffer) = d3d.back_buffer() {
+            let copy_w = self.width.min(d3d.width);
+            let copy_h = self.height.min(d3d.height);
+            let row_pitch = self.width.saturating_mul(4);
+            let dst_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: copy_w,
+                bottom: copy_h,
+                back: 1,
+            };
+            unsafe {
+                d3d.context.UpdateSubresource(
+                    &back_buffer,
+                    0,
+                    Some(&dst_box),
+                    frame.as_ptr() as *const _,
+                    row_pitch,
+                    0,
+                );
+            }
+            d3d.present();
+            self.rendered_any = true;
+            self.next_frame_due = now + self.frame_interval;
+            presented = true;
         }
 
-        d3d.present();
-        self.rendered_any = true;
-        self.next_frame_due = now + self.frame_interval;
-        true
+        // Return buffer to spare slot so reader thread reuses it with zero allocation.
+        if let Some(ref shared) = self.shared {
+            let (lock, cvar) = &**shared;
+            if let Ok(mut slot) = lock.lock() {
+                if slot.spare.is_none() {
+                    slot.spare = Some(frame);
+                }
+                cvar.notify_all();
+            }
+        }
+
+        presented
     }
 }
 
 impl Drop for FfmpegPlayer {
     fn drop(&mut self) {
-        self.kill_process();
+        self.stop_process();
     }
 }

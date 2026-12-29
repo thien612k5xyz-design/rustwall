@@ -210,7 +210,7 @@ impl Config {
         out.push_str("# Cau hinh RustWall\n");
         if let Some(ref video) = self.current_video {
             out.push_str("current_video=");
-            out.push_str(video);
+            out.push_str(&sanitize_line(video));
             out.push('\n');
         }
         out.push_str("fit_mode=");
@@ -239,7 +239,7 @@ impl Config {
         out.push('\n');
         for item in &self.recent {
             out.push_str("recent=");
-            out.push_str(item);
+            out.push_str(&sanitize_line(item));
             out.push('\n');
         }
         let _ = fs::write(path, out);
@@ -257,6 +257,10 @@ impl Config {
             self.recent.remove(idx);
         }
     }
+}
+
+fn sanitize_line(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
 pub fn display_name(path: &str) -> String {

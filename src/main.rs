@@ -9,11 +9,12 @@ mod tray;
 mod ui;
 mod wallpaper;
 
+use std::cell::RefCell;
 use std::env;
 
 use windows::core::{w, GUID};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -58,6 +59,43 @@ const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
 
+struct SingleInstanceGuard {
+    handle: HANDLE,
+    owned: bool,
+}
+
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, true, w!("Local\\RustWallSingleInstance")) else {
+                return None;
+            };
+            let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            if already_exists {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self {
+                handle,
+                owned: true,
+            })
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.owned {
+                let _ = ReleaseMutex(self.handle);
+            }
+            if !self.handle.is_invalid() {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 fn is_on_battery() -> bool {
     unsafe {
         let mut status = SYSTEM_POWER_STATUS::default();
@@ -80,14 +118,31 @@ struct AppState {
     tick_timer_running: bool,
     tick_timer_ms: u32,
     allow_battery: bool,
+    exiting: bool,
 }
 
-static mut APP_STATE: *mut AppState = std::ptr::null_mut();
+thread_local! {
+    // Eliminates `static mut` and prevents aliasing UB during nested modal message loops
+    // (GetOpenFileNameW / TrackPopupMenu). Borrows are always released before modal calls.
+    static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP_STATE.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let state = guard.as_mut()?;
+        Some(f(state))
+    })
+}
 
 impl AppState {
     fn check_battery_exit(&mut self) -> bool {
+        if self.exiting {
+            return true;
+        }
         if self.cfg.exit_on_battery && !self.allow_battery && is_on_battery() {
             memory::log_line("exiting: unplugged (running on battery)");
+            self.exiting = true;
             self.manager.stop_and_clear();
             unsafe {
                 PostQuitMessage(0);
@@ -98,7 +153,7 @@ impl AppState {
     }
 
     fn sync_tick_timer(&mut self) {
-        let should_run = self.manager.is_active() && !self.manager.is_effectively_paused();
+        let should_run = !self.exiting && self.manager.is_active() && !self.manager.is_effectively_paused();
         // Use 16ms/10ms timer granularity (Windows timer quantizes to 15.6ms) while
         // wallpaper.rs enforces the exact target_fps frame cap.
         let desired_ms = if self.cfg.target_fps <= 30 { 16 } else { 10 };
@@ -134,7 +189,7 @@ impl AppState {
     }
 
     fn apply_video_path(&mut self, path: &str) {
-        if !is_supported_video(path) {
+        if self.exiting || !is_supported_video(path) {
             return;
         }
         self.cfg.current_video = Some(path.to_string());
@@ -144,23 +199,19 @@ impl AppState {
         self.refresh_ui();
     }
 
-    fn open_picker(&mut self, owner: HWND) {
-        if let Some(path) = pick_video_file(owner) {
-            self.apply_video_path(&path);
-        }
-    }
-
-    fn handle_ui_action(&mut self, id: usize) {
+    /// Returns `Some(owner_hwnd)` when caller should open the modal file picker AFTER
+    /// releasing the `RefCell` borrow on `APP_STATE`.
+    fn handle_ui_action(&mut self, id: usize) -> Option<HWND> {
         if let Some(ref panel) = self.panel {
             if panel.is_updating() {
-                return;
+                return None;
             }
         }
 
         match id {
             ID_BTN_PICK => {
                 let owner = self.panel.as_ref().map(|p| p.owner()).unwrap_or(self.hwnd);
-                self.open_picker(owner);
+                return Some(owner);
             }
             ID_BTN_APPLY | ID_LIST_RECENT => {
                 let path = self
@@ -262,16 +313,19 @@ impl AppState {
             }
             _ => {}
         }
+        None
     }
 
-    fn handle_tray_command(&mut self, id: usize) {
+    /// Returns `Some(owner_hwnd)` when caller should open the modal file picker AFTER
+    /// releasing the `RefCell` borrow on `APP_STATE`.
+    fn handle_tray_command(&mut self, id: usize) -> Option<HWND> {
         match id {
             ID_TRAY_OPEN_UI => {
                 let _ = ControlPanel::open_or_focus(&mut self.panel, self.hwnd, &self.cfg);
                 self.refresh_ui();
             }
             ID_TRAY_PICK_VIDEO => {
-                self.open_picker(self.hwnd);
+                return Some(self.hwnd);
             }
             ID_TRAY_TOGGLE_PAUSE => {
                 let paused = self.manager.is_effectively_paused();
@@ -337,6 +391,7 @@ impl AppState {
                 let _ = set_autostart(!enabled);
             }
             ID_TRAY_EXIT => {
+                self.exiting = true;
                 self.manager.stop_and_clear();
                 unsafe {
                     PostQuitMessage(0);
@@ -344,6 +399,13 @@ impl AppState {
             }
             _ => {}
         }
+        None
+    }
+}
+
+fn open_picker_outside_borrow(owner: HWND) {
+    if let Some(path) = pick_video_file(owner) {
+        let _ = with_app(|state| state.apply_video_path(&path));
     }
 }
 
@@ -353,28 +415,35 @@ unsafe extern "system" fn app_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state_ptr = APP_STATE;
-    if !state_ptr.is_null() {
-        let state = &mut *state_ptr;
+    let taskbar_match = with_app(|state| {
         if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
             state.tray.add("RustWall - Hình nền động");
             state.manager.reattach_after_shell_change(&state.cfg);
             state.refresh_ui();
-            return LRESULT(0);
+            true
+        } else {
+            false
         }
-        match msg {
-            WM_POWERBROADCAST => {
-                if wparam.0 == PBT_POWERSETTINGCHANGE || wparam.0 == PBT_APMPOWERSTATUSCHANGE {
-                    let _ = state.check_battery_exit();
-                }
-                return LRESULT(1);
+    })
+    .unwrap_or(false);
+    if taskbar_match {
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_POWERBROADCAST => {
+            if wparam.0 == PBT_POWERSETTINGCHANGE || wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                let _ = with_app(|state| state.check_battery_exit());
             }
-            WM_TIMER => {
+            LRESULT(1)
+        }
+        WM_TIMER => {
+            let _ = with_app(|state| {
                 if wparam.0 == TIMER_TICK_ID {
                     state.manager.tick(&state.cfg);
                 } else if wparam.0 == TIMER_WATCH_ID {
                     if state.check_battery_exit() {
-                        return LRESULT(0);
+                        return;
                     }
                     state.manager.maintain_zorder(&state.cfg);
                     if let Some(ref panel) = state.panel {
@@ -385,54 +454,81 @@ unsafe extern "system" fn app_wnd_proc(
                         );
                     }
                 }
-                return LRESULT(0);
-            }
-            WM_APP_MEDIA_EVENT => {
+            });
+            LRESULT(0)
+        }
+        WM_APP_MEDIA_EVENT => {
+            let _ = with_app(|state| {
                 state.manager.on_media_event(wparam.0 as u32, &state.cfg);
                 state.refresh_ui();
-                return LRESULT(0);
+            });
+            LRESULT(0)
+        }
+        WM_APP_UI_ACTION => {
+            let pick_owner = with_app(|state| state.handle_ui_action(wparam.0)).flatten();
+            if let Some(owner) = pick_owner {
+                open_picker_outside_borrow(owner);
             }
-            WM_APP_UI_ACTION => {
-                state.handle_ui_action(wparam.0);
-                return LRESULT(0);
-            }
-            WM_APP_UI_CLOSED => {
+            LRESULT(0)
+        }
+        WM_APP_UI_CLOSED => {
+            let _ = with_app(|state| {
                 // Free the entire control panel state & trim working set for minimum RAM.
                 state.panel = None;
                 trim_working_set();
-                return LRESULT(0);
-            }
-            WM_TRAY_ICON => {
-                let mouse_msg = lparam.0 as u32;
-                if mouse_msg == WM_LBUTTONDBLCLK {
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let mouse_msg = lparam.0 as u32;
+            if mouse_msg == WM_LBUTTONDBLCLK {
+                let _ = with_app(|state| {
                     let _ = ControlPanel::open_or_focus(&mut state.panel, hwnd, &state.cfg);
                     state.refresh_ui();
-                } else if mouse_msg == WM_RBUTTONUP {
-                    let paused = state.manager.is_effectively_paused();
-                    state
-                        .tray
-                        .show_menu(&state.cfg, paused, is_autostart_enabled());
+                });
+            } else if mouse_msg == WM_RBUTTONUP {
+                // Snapshot data and drop RefCell borrow BEFORE TrackPopupMenu modal loop.
+                let snapshot = with_app(|state| {
+                    (
+                        state.cfg.clone(),
+                        state.manager.is_effectively_paused(),
+                    )
+                });
+                if let Some((cfg, paused)) = snapshot {
+                    if let Some(cmd_id) =
+                        TrayIcon::show_context_menu(hwnd, &cfg, paused, is_autostart_enabled())
+                    {
+                        let pick_owner =
+                            with_app(|state| state.handle_tray_command(cmd_id)).flatten();
+                        if let Some(owner) = pick_owner {
+                            open_picker_outside_borrow(owner);
+                        }
+                    }
                 }
-                return LRESULT(0);
             }
-            WM_COMMAND => {
-                let id = wparam.0 & 0xFFFF;
-                state.handle_tray_command(id);
-                return LRESULT(0);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let pick_owner = with_app(|state| state.handle_tray_command(id)).flatten();
+            if let Some(owner) = pick_owner {
+                open_picker_outside_borrow(owner);
             }
-            WM_DISPLAYCHANGE => {
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            let _ = with_app(|state| {
                 state.manager.reattach_after_shell_change(&state.cfg);
                 state.refresh_ui();
-                return LRESULT(0);
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                return LRESULT(0);
-            }
-            _ => {}
+            });
+            LRESULT(0)
         }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn parse_cli() -> (bool, bool, Option<String>) {
@@ -463,19 +559,39 @@ fn main() {
         // Ensure real physical pixels on 2.8K (2560x1600 / 2880x1800) high-DPI displays.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // Single-instance guard.
-        let mutex = CreateMutexW(None, true, w!("Local\\RustWallSingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(m) = mutex {
-                let _ = ReleaseMutex(m);
+        // Single-instance guard (RAII: only releases if owned, always closes handle).
+        let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+            return;
+        };
+
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mf_ok = MFStartup(MF_VERSION, 0).is_ok();
+        memory::reset_log();
+        memory::log_line("RustWall starting...");
+
+        if !mf_ok {
+            memory::log_line("MFStartup failed");
+        }
+
+        let (start_minimized, allow_battery, cli_video) = parse_cli();
+        let mut cfg = Config::load();
+        if let Some(ref v) = cli_video {
+            cfg.current_video = Some(v.clone());
+            cfg.add_recent(v);
+            cfg.save();
+        }
+
+        // Exit immediately if unplugged and exit_on_battery is enabled (unless --allow-battery).
+        if cfg.exit_on_battery && !allow_battery && is_on_battery() {
+            memory::log_line("exiting on startup: running on battery (exit_on_battery=1)");
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            if com_ok {
+                CoUninitialize();
             }
             return;
         }
-
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = MFStartup(MF_VERSION, 0);
-        memory::reset_log();
-        memory::log_line("RustWall starting...");
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -503,30 +619,15 @@ fn main() {
         ) {
             Ok(h) => h,
             Err(_) => {
-                let _ = MFShutdown();
-                CoUninitialize();
+                if mf_ok {
+                    let _ = MFShutdown();
+                }
+                if com_ok {
+                    CoUninitialize();
+                }
                 return;
             }
         };
-
-        let (start_minimized, allow_battery, cli_video) = parse_cli();
-        let mut cfg = Config::load();
-        if let Some(ref v) = cli_video {
-            cfg.current_video = Some(v.clone());
-            cfg.add_recent(v);
-            cfg.save();
-        }
-
-        // Exit immediately if unplugged and exit_on_battery is enabled (unless --allow-battery).
-        if cfg.exit_on_battery && !allow_battery && is_on_battery() {
-            memory::log_line("exiting on startup: running on battery (exit_on_battery=1)");
-            let _ = MFShutdown();
-            CoUninitialize();
-            if let Ok(m) = mutex {
-                let _ = ReleaseMutex(m);
-            }
-            return;
-        }
 
         let power_notify = RegisterPowerSettingNotification(
             HANDLE(hwnd.0),
@@ -539,31 +640,35 @@ fn main() {
         let tray = TrayIcon::new(hwnd);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
-        let state = Box::new(AppState {
-            hwnd,
-            cfg,
-            manager,
-            tray,
-            panel: None,
-            taskbar_created_msg,
-            tick_timer_running: false,
-            tick_timer_ms: 0,
-            allow_battery,
+        APP_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(AppState {
+                hwnd,
+                cfg,
+                manager,
+                tray,
+                panel: None,
+                taskbar_created_msg,
+                tick_timer_running: false,
+                tick_timer_ms: 0,
+                allow_battery,
+                exiting: false,
+            });
         });
-        APP_STATE = Box::into_raw(state);
 
-        let app = &mut *APP_STATE;
-        if let Some(video) = app.cfg.current_video.clone() {
-            let _ = app.manager.apply_video(&app.cfg, &video);
-        }
+        let _ = with_app(|app| {
+            if let Some(video) = app.cfg.current_video.clone() {
+                let _ = app.manager.apply_video(&app.cfg, &video);
+            }
+            if !start_minimized {
+                let _ = ControlPanel::open_or_focus(&mut app.panel, hwnd, &app.cfg);
+            }
+            app.refresh_ui();
+        });
 
-        // Light 5s timer solely for keeping desktop z-order healthy and updating UI status.
+        // Light 5s timer solely for keeping desktop z-order healthy, checking battery fallback,
+        // and updating UI status.
         let _ = SetTimer(Some(hwnd), TIMER_WATCH_ID, 5000, None);
 
-        if !start_minimized {
-            let _ = ControlPanel::open_or_focus(&mut app.panel, hwnd, &app.cfg);
-        }
-        app.refresh_ui();
         if start_minimized {
             trim_working_set();
         }
@@ -580,15 +685,17 @@ fn main() {
             let _ = UnregisterPowerSettingNotification(pn);
         }
 
-        // Clean shutdown: drops WallpaperManager (destroys surface & restores desktop) & TrayIcon.
-        let boxed = Box::from_raw(APP_STATE);
-        APP_STATE = std::ptr::null_mut();
-        drop(boxed);
+        // Clean shutdown: drops WallpaperManager (destroys surface & restores desktop) & TrayIcon
+        // strictly before MFShutdown() and CoUninitialize().
+        APP_STATE.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
 
-        let _ = MFShutdown();
-        CoUninitialize();
-        if let Ok(m) = mutex {
-            let _ = ReleaseMutex(m);
+        if mf_ok {
+            let _ = MFShutdown();
+        }
+        if com_ok {
+            CoUninitialize();
         }
     }
 }

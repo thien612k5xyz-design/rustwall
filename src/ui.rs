@@ -1,4 +1,4 @@
-use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -75,7 +75,7 @@ pub struct ControlPanel {
     updating: bool,
 }
 
-static mut GLOBAL_APP_HWND: isize = 0;
+static GLOBAL_APP_HWND: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn ui_wnd_proc(
     hwnd: HWND,
@@ -94,9 +94,10 @@ unsafe extern "system" fn ui_wnd_proc(
                 }
                 _ => true,
             };
-            if notify_ok && GLOBAL_APP_HWND != 0 {
+            let app = GLOBAL_APP_HWND.load(Ordering::Relaxed);
+            if notify_ok && app != 0 {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(HWND(GLOBAL_APP_HWND as *mut _)),
+                    Some(HWND(app as *mut _)),
                     WM_APP_UI_ACTION,
                     WPARAM(id),
                     lparam,
@@ -105,9 +106,10 @@ unsafe extern "system" fn ui_wnd_proc(
             LRESULT(0)
         }
         WM_HSCROLL => {
-            if GLOBAL_APP_HWND != 0 {
+            let app = GLOBAL_APP_HWND.load(Ordering::Relaxed);
+            if app != 0 {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(HWND(GLOBAL_APP_HWND as *mut _)),
+                    Some(HWND(app as *mut _)),
                     WM_APP_UI_ACTION,
                     WPARAM(ID_SLIDER_VOL),
                     lparam,
@@ -120,9 +122,10 @@ unsafe extern "system" fn ui_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if GLOBAL_APP_HWND != 0 {
+            let app = GLOBAL_APP_HWND.load(Ordering::Relaxed);
+            if app != 0 {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(HWND(GLOBAL_APP_HWND as *mut _)),
+                    Some(HWND(app as *mut _)),
                     WM_APP_UI_CLOSED,
                     WPARAM(0),
                     LPARAM(0),
@@ -140,7 +143,7 @@ pub fn pick_video_file(owner: HWND) -> Option<String> {
         .encode_utf16()
         .collect();
     let title = to_wide_null("Chọn video làm hình nền động");
-    let mut file_buf = vec![0u16; 1024];
+    let mut file_buf = vec![0u16; 4096];
 
     let mut ofn = OPENFILENAMEW::default();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -196,7 +199,7 @@ impl ControlPanel {
 
     fn create(app_hwnd: HWND, cfg: &Config) -> Option<Self> {
         unsafe {
-            GLOBAL_APP_HWND = app_hwnd.0 as isize;
+            GLOBAL_APP_HWND.store(app_hwnd.0 as isize, Ordering::Relaxed);
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -562,7 +565,6 @@ impl ControlPanel {
             panel.sync_from_config(cfg, false, "Chưa khởi tạo", "-");
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            let _ = ptr::null::<u8>();
             Some(panel)
         }
     }

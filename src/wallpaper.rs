@@ -50,7 +50,6 @@ pub struct WallpaperManager {
     pub last_status: String,
     pub backend_label: String,
     z_check_counter: u32,
-    pending_post_init_trim: bool,
 }
 
 unsafe extern "system" fn surface_wnd_proc(
@@ -81,7 +80,6 @@ impl WallpaperManager {
             last_status: "Chưa chọn video hình nền".to_string(),
             backend_label: "-".to_string(),
             z_check_counter: 0,
-            pending_post_init_trim: false,
         }
     }
 
@@ -167,7 +165,6 @@ impl WallpaperManager {
         self.current_video = Some(video_path.to_string());
         self.user_paused = false;
         self.z_check_counter = 0;
-        self.pending_post_init_trim = true;
 
         let mut using_ffmpeg = false;
         let mut loaded_any = false;
@@ -343,7 +340,6 @@ impl WallpaperManager {
                 if player.ready {
                     mh.fallback_deadline = None;
                     mh.force_redraw = true;
-                    self.pending_post_init_trim = true;
                 }
                 if player.has_error() {
                     need_fallback.push(idx);
@@ -452,22 +448,7 @@ impl WallpaperManager {
             return;
         }
 
-        // Trim cold init pages once after video playback has settled (major RAM reduction).
         self.z_check_counter = self.z_check_counter.wrapping_add(1);
-        if self.pending_post_init_trim && self.z_check_counter >= 1 {
-            self.pending_post_init_trim = false;
-            trim_working_set();
-            if let Some(mh) = self.hosts.first() {
-                let t = match mh.decoder {
-                    Some(ActiveDecoder::MediaEngine(ref p)) => p.current_time(),
-                    _ => 0.0,
-                };
-                log_line(&format!(
-                    "post-init trim complete: frames={} video_time={:.2}s",
-                    mh.frames_rendered, t
-                ));
-            }
-        }
         if let Some(host) = self.host {
             if !is_host_valid(&host) {
                 self.reattach_after_shell_change(cfg);

@@ -1,5 +1,5 @@
 use windows::core::{implement, Interface, Result, BSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory,
-    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MFCreateAttributes,
+    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, IMFMediaError, MFCreateAttributes,
     MFCreateDXGIDeviceManager, MFVideoNormalizedRect, MFARGB, MF_MEDIA_ENGINE_CALLBACK,
     MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ENDED,
     MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,
@@ -426,15 +426,35 @@ impl MediaEnginePlayer {
         if self.failed {
             return true;
         }
-        unsafe { self.engine.GetError().is_ok() }
+        // Call raw COM vtable directly because GetError returns S_OK with NULL pointer
+        // when there is no error (and Err only on real COM failures).
+        unsafe {
+            let mut err_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = (Interface::vtable(&self.engine).GetError)(self.engine.as_raw(), &mut err_ptr);
+            if hr.is_err() {
+                return true;
+            }
+            if !err_ptr.is_null() {
+                // Take ownership solely to release the COM reference cleanly.
+                drop(IMFMediaError::from_raw(err_ptr));
+                return true;
+            }
+            false
+        }
     }
 
     /// Transfers a new hardware-decoded frame straight into the D3D11 swap chain back buffer
     /// if a new frame is ready. Returns `true` if a frame was rendered.
     pub fn tick_and_render(&mut self, d3d: &D3DHost, fit: FitMode, force: bool) -> bool {
         unsafe {
-            let has_new = self.engine.OnVideoStreamTick().is_ok();
-            if !has_new && !force {
+            // Must inspect raw HRESULT because S_FALSE (1) means "no new frame yet"
+            // and would be treated as Ok by the Result<()> projection.
+            let mut pts = 0i64;
+            let hr = (Interface::vtable(&self.engine).OnVideoStreamTick)(
+                self.engine.as_raw(),
+                &mut pts,
+            );
+            if hr.is_err() || (hr != S_OK && !force) {
                 return false;
             }
             if !self.engine.HasVideo().as_bool() {

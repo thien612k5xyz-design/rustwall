@@ -8,7 +8,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 
 use crate::config::{to_wide_null, Config, FitMode, GpuMode};
@@ -83,10 +83,17 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_menu(&self, cfg: &Config, paused: bool, autostart: bool) {
+    /// Shows the context menu and returns the chosen command ID directly via `TPM_RETURNCMD`
+    /// so no `AppState` borrow needs to be held across the modal message loop.
+    pub fn show_context_menu(
+        hwnd: HWND,
+        cfg: &Config,
+        paused: bool,
+        autostart: bool,
+    ) -> Option<usize> {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
-                return;
+                return None;
             };
 
             let _ = AppendMenuW(
@@ -216,17 +223,22 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
                 menu,
-                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 Some(0),
-                self.hwnd,
+                hwnd,
                 None,
             );
             let _ = DestroyMenu(menu);
+            if cmd.0 > 0 {
+                Some(cmd.0 as usize)
+            } else {
+                None
+            }
         }
     }
 }
